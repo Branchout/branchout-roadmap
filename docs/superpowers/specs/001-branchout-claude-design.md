@@ -200,28 +200,29 @@ sandbox or doing build/test work without claude in the loop.
 
 Two paths converging on the same on-disk identity directory.
 
-**Guided path** (`branchout claude setup [<name>]` with no auth flags). Picks
-or creates a minimal bootstrap identity that exists only to host the setup
-session, then exec's
-`branchout claude run --as <bootstrap> "/setup-claude-identity <name>"`. The
-slash-command invokes the `setup-claude-identity` skill that ships in module
-003. The skill walks the user through committer details, prints exact
-commands the user runs in their *own host shell* to generate keys
-(`gpg --quick-gen-key ...`), reads back fingerprints from non-secret outputs
-(user pastes them), and records App ID / installation ID / token via paths to
-host files. The skill never receives a secret value as text; only paths and
-non-secret metadata cross into the Claude session.
+**Guided path** (`branchout claude setup [<name>]` with no auth flags). Runs
+`claude` **directly on the host, unsandboxed, with the user's permissions**,
+invoking the `setup-claude-identity` skill that ships in module 003. Setup is
+unsandboxed because it intentionally needs powers a sandbox would deny:
+generating a GPG keypair into the user's keyring, running `gh auth login`
+that opens the host's browser, listening on a localhost port for the GitHub
+App Manifest callback, and writing host paths under `~/branchout/$NAME/`.
+The skill walks the user through committer details, runs the chosen auth
+subflow, and writes the identity directory. There is no sandbox, no
+bootstrap identity — just `claude` running with the user's normal
+filesystem and network access for the duration of setup.
 
 **Direct path** (`branchout claude setup <name>` with auth flags). Fully
-non-interactive. Reads referenced files from disk by path. Writes the identity
-directory atomically (write `<name>.tmp/`, validate, rename to `<name>/`). No
-Claude involved. Suitable for scripted provisioning on teammate machines or
-CI.
+non-interactive, no Claude. Reads referenced files from disk by path. Writes
+the identity directory atomically (write `<name>.tmp/`, validate, rename to
+`<name>/`). Suitable for scripted provisioning on teammate machines or CI.
 
 Either path ends with: validate files, set
 `BRANCHOUT_CLAUDE_DEFAULT_IDENTITY` in `branchoutrc` if unset and this is the
-first identity, print summary including next steps (build the image, do the
-one-time interactive Claude OAuth login).
+first identity, print summary including next steps (build the image, run
+`branchout claude --as <name>` once interactively to do the per-identity
+Claude OAuth login *inside* the sandbox, since that login is what the
+sandboxed bot will then use).
 
 ### `branchout-claude-build`
 
@@ -499,26 +500,40 @@ $ branchout claude setup
 
 1. Dispatcher → `branchout-claude-setup`. No `<name>` and no auth flags →
    guided path.
-2. Setup picks or creates a minimal bootstrap identity that exists only to
-   host the setup session.
-3. Setup exec's `branchout-claude-run --as <bootstrap>` with a slash-command
-   argument invoking `/setup-claude-identity` (skill in module 003).
-4. Inside the sandboxed claude session, the skill walks the user: asks for
-   committer name/email; asks which auth method; runs the matching subflow
-   (gh login, manifest flow, PAT page, or BYO App). For secrets, it prints
-   exact commands the user runs in their own host shell and reads back only
-   non-secret metadata or paths.
-5. Skill writes the identity directory atomically. If this is the first
-   non-bootstrap identity, skill writes `BRANCHOUT_CLAUDE_DEFAULT_IDENTITY` to
-   `branchoutrc`.
-6. Skill prints summary and next steps: build images if needed, do the
-   one-time interactive `branchout claude --as <name>` to complete claude
-   OAuth login.
-7. Claude session ends → container exits.
+2. Setup execs `claude` **on the host, unsandboxed**, invoking the
+   `/setup-claude-identity` skill (ships in module 003). The session has the
+   user's normal filesystem and network access — needed for keypair
+   generation, `gh auth login` browser flow, App Manifest localhost
+   callback, and writing host paths.
+3. The skill walks the user: asks for the new identity's name, committer
+   name/email, then asks which auth method. For each method it runs the
+   matching subflow on the host:
+   - `--auth=gh` → invokes `gh auth login` for the bot account.
+   - `--auth=app-template` → starts the ncat localhost callback listener,
+     opens the GitHub manifest URL in the user's browser, captures the
+     resulting App credentials.
+   - `--auth=pat` → opens the prefilled PAT page in the user's browser,
+     reads the user-provided token from a file.
+   - `--auth=app` → reads App ID / installation ID / PEM path from the
+     user.
+4. The skill generates the GPG keypair (via `gpg --quick-gen-key`) on the
+   host, into the user's keyring, then exports it into the identity
+   directory. If `--reuse-key-from <other>` is supplied, copies the key
+   from there instead.
+5. The skill writes the identity directory atomically (`<name>.tmp/` →
+   rename to `<name>/`). If this is the first identity, it writes
+   `BRANCHOUT_CLAUDE_DEFAULT_IDENTITY=<name>` to
+   `~/branchout/$NAME/branchoutrc`.
+6. The skill prints summary and next steps: build images if needed, then
+   run `branchout claude --as <name>` once interactively to complete the
+   per-identity Claude OAuth login *inside* the sandbox. (That login is
+   what the sandboxed bot uses going forward.)
+7. The host Claude session ends.
 
 The non-interactive variant skips steps 2–6: `branchout claude setup bot
---auth=app --app-id=N --installation-id=M --pem-file=...` populates the
-identity directory directly from flags + file paths.
+--auth=app --app-id=N --installation-id=M --pem-file=...` runs as plain bash
+(no Claude) and populates the identity directory directly from flags + file
+paths.
 
 ### Trace 3 — `branchout claude build maven`
 
@@ -697,40 +712,28 @@ in a future release.
 - `--no-sandbox` for human-owned identities that occasionally want an
   unrestricted shell.
 
-## Bootstrap identity
+## Setup runs unsandboxed
 
-The guided setup path needs *some* identity to run the setup-skill session
-under, before any user-defined identity exists. v1 implements this as a
-**throwaway bootstrap identity** generated automatically the first time
-`branchout claude setup` runs without flags.
+The guided setup path runs `claude` directly on the host with the user's
+permissions, not in a container. This is intentional. Setup needs powers
+that a sandbox would deny:
 
-Properties of the bootstrap identity:
+- generating a GPG keypair into the user's keyring,
+- running `gh auth login`, which opens the host's browser,
+- listening on a localhost port for the GitHub App Manifest callback,
+- writing host paths under `~/branchout/$NAME/`.
 
-- Stored at `~/branchout/$NAME/claude/identities/_bootstrap/`. The leading
-  underscore marks it as reserved; setup refuses to create user identities
-  with names starting with `_`.
-- Has a freshly generated, ephemeral GPG keypair (the keypair is generated
-  inline during bootstrap creation, not reused).
-- Has **no GitHub auth** — the bootstrap identity exists only to host a
-  Claude session for the setup skill. It cannot sign commits to a remote, can
-  not push, can not open PRs. Any attempt to use it for those operations
-  fails inside the sandbox at the network step.
-- Has its own minimal `claude-state/` so the user can complete the one-time
-  Claude OAuth login inside the bootstrap session if they choose.
-- Is reused across subsequent `branchout claude setup` invocations for the
-  same branchout. It is not deleted automatically.
-- Is excluded from `branchout claude show` by default; pass
-  `branchout claude show --include-bootstrap` to see it.
-- Cannot be set as the default identity — `BRANCHOUT_CLAUDE_DEFAULT_IDENTITY`
-  rejects names starting with `_`.
+Once setup completes and a real identity exists, every other `branchout
+claude` invocation runs sandboxed under that identity. The unsandboxed
+window is exactly the duration of the setup session whose only job is to
+produce the identity files — a session the user is driving anyway. This
+gets us out of the chicken-and-egg "the sandbox needs an identity to run
+in, but setup is the thing creating that identity" without inventing a
+reserved-name "bootstrap identity" concept.
 
-`branchout claude setup --reset-bootstrap` regenerates the bootstrap identity
-(useful if the ephemeral keypair is corrupted or the Claude session state
-needs clearing). The user-defined identities are unaffected.
-
-Once at least one user-defined identity exists, the guided setup flow can run
-under that identity instead of the bootstrap identity if the user prefers,
-since user-defined identities also have working `claude-state/` directories.
+The non-interactive direct path (`branchout claude setup <name> --auth=...`)
+is plain bash with no Claude involved at all, and likewise unsandboxed —
+it's just running on the host filesystem.
 
 ## GPG key sharing across identities
 
