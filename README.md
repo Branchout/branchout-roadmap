@@ -36,6 +36,7 @@ handling, testing, migration, and explicit non-goals / future work.
 | 002 | branchout-reviewer             | planned  | 001        |
 | 003 | review-branchout-pr skill      | planned  | —          |
 | 004 | packaging (homebrew + debian)  | planned  | 001, 002   |
+| 005 | branchout-todo                 | draft    | 004        |
 
 Status values: `draft` (in progress), `accepted` (ready to plan/build),
 `in-progress` (plan being executed), `done` (shipped), `abandoned` (decided
