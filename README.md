@@ -38,6 +38,7 @@ handling, testing, migration, and explicit non-goals / future work.
 | 004 | packaging (homebrew + debian)  | planned  | 001, 002   |
 | 005 | modules on the PATH            | draft    | —          |
 | 006 | claude plugins per projection  | draft    | 001        |
+| 007 | branchout-todo                 | draft    | 004, 005, 006 |
 
 Status values: `draft` (in progress), `accepted` (ready to plan/build),
 `in-progress` (plan being executed), `done` (shipped), `abandoned` (decided
